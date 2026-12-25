@@ -1,0 +1,104 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v2
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: 3.11
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+      - name: Run tests
+        run: |
+          pytest test_app.py
+
+  deploy:
+    runs-on: [self-hosted, local-k8s]
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Add local tools to PATH
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.docker/bin" >> "$GITHUB_PATH"
+      - name: Checkout
+        uses: actions/checkout@v2
+      - name: Use PersonalAgent Kind cluster
+        run: |
+          cluster="pa-durgasai-task-tracker-9cf058"
+          kubeconfig="$HOME/.kube/personalagent/pa-durgasai-task-tracker-9cf058-config"
+          if ! kind get clusters | grep -Fx "$cluster" >/dev/null; then
+            echo "Kind cluster $cluster is not available" >&2
+            exit 1
+          fi
+          if [ ! -f "$kubeconfig" ]; then
+            echo "Dedicated kubeconfig not found at $kubeconfig" >&2
+            exit 1
+          fi
+          KUBECONFIG="$kubeconfig" kubectl --context "kind-$cluster" cluster-info
+          printf 'KUBECONFIG=%s\n' "$kubeconfig" >> "$GITHUB_ENV"
+          printf 'KIND_CLUSTER=%s\n' "$cluster" >> "$GITHUB_ENV"
+          printf 'cluster=%s\n' "$cluster" >> "$GITHUB_ENV"
+      - name: Configure noninteractive Docker access
+        run: |
+          docker_context="$(docker context show)"
+          docker_host="$(docker context inspect "$docker_context" --format '{{.Endpoints.docker.Host}}')"
+          if [ -z "$docker_host" ]; then echo "Docker context has no endpoint" >&2; exit 1; fi
+          docker_config="$(mktemp -d "$RUNNER_TEMP/docker-config.XXXXXX")"
+          printf 'DOCKER_HOST=%s\n' "$docker_host" >> "$GITHUB_ENV"
+          printf 'DOCKER_CONFIG=%s\n' "$docker_config" >> "$GITHUB_ENV"
+      - name: Build Docker image
+        run: |
+          docker build -t task-tracker .
+          kind load docker-image task-tracker --name "$cluster"
+      - name: Check NodePort availability
+        run: |
+          own_service="task-tracker/task-tracker"
+          services="$(kubectl get services --all-namespaces -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{range .spec.ports[*]}{.nodePort}{" "}{end}{"\n"}{end}')"
+          if printf '%s\n' "$services" | awk -v own_service="$own_service" '$1 != own_service { for (i=2; i<=NF; i++) if ($i == "30080") found=1 } END { exit !found }'; then
+            echo 'NodePort 30080 is already assigned' >&2
+            exit 1
+          fi
+      - name: Apply Kubernetes manifests
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl rollout status deployment/task-tracker --namespace task-tracker
+      - name: Summarize local NodePort URL
+        run: |
+          context="$(kubectl config current-context)"
+          case "$context" in
+            kind-*) cluster="${context#kind-}" ;;
+            *) echo "Expected a Kind context, got $context" >&2; exit 1 ;;
+          esac
+          if ! mapping="$(docker port "${cluster}-control-plane" 30080/tcp)"; then
+            echo "Could not read the Kind host-port mapping for NodePort 30080" >&2
+            exit 1
+          fi
+          host_port="$(printf '%s\n' "$mapping" | awk -F: 'NF { port=$NF } END { print port }')"
+          if [ -z "$host_port" ]; then
+            echo "No host-port mapping found for NodePort 30080" >&2
+            exit 1
+          fi
+          printf 'http://localhost:%s\n' "$host_port" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify NodePort
+        run: |
+          own_service="task-tracker/task-tracker"
+          if kubectl get services --all-namespaces -o jsonpath='{.items[*].metadata.name} {.items[*].spec.ports[0].nodePort}' | awk "{print \\$2 ' - ' \\$1}" | grep '30080' | grep -v "${own_service}"; then
+            echo "NodePort 30080 is already assigned";
+            exit 1;
+          fi;
+      - name: Update Deployment Image
+        run: |
+          kubectl set image deployment/task-tracker task-tracker=task-tracker:latest --namespace task-tracker
